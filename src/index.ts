@@ -115,7 +115,7 @@ export class LLMCache {
       const entry = await this.#read(key);
       if (entry) {
         this.#stats.hits++;
-        return (entry.chunks ? replay(entry.chunks.map((c) => revive(c))) : revive(entry.response)) as T;
+        return (Array.isArray(entry.chunks) ? replay(entry.chunks.map((c) => revive(c))) : revive(entry.response)) as T;
       }
     }
     this.#stats.misses++;
@@ -170,9 +170,10 @@ export class LLMCache {
   async #read(key: string): Promise<Entry | undefined> {
     const entry = await this.store.get(key);
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return undefined;
+    if (entry.chunks !== undefined && !Array.isArray(entry.chunks)) return undefined;
     if (!("response" in entry) && !Array.isArray(entry.chunks)) return undefined;
     if (this.#ttl !== undefined) {
-      const createdAt = Date.parse(entry.createdAt);
+      const createdAt = typeof entry.createdAt === "string" ? Date.parse(entry.createdAt) : NaN;
       if (Number.isNaN(createdAt) || Date.now() - createdAt >= this.#ttl) return undefined;
     }
     return entry;
@@ -249,7 +250,7 @@ export function cachedClient<T extends object>(client: T, options: CachedClientO
               options,
             );
         }
-        if (value instanceof Promise || ArrayBuffer.isView(value)) return value;
+        if (isLeafObject(value)) return value;
         return wrapObject(value as object, childPath);
       },
     });
@@ -361,6 +362,24 @@ function decycle(value: unknown, seen = new WeakSet<object>()): unknown {
   } finally {
     seen.delete(value);
   }
+}
+
+function isLeafObject(value: unknown): boolean {
+  return (
+    value instanceof Promise ||
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Error ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof URL ||
+    value instanceof URLSearchParams ||
+    value instanceof Headers ||
+    value instanceof AbortSignal ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value)
+  );
 }
 
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {

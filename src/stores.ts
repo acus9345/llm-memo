@@ -6,7 +6,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 function isEntry(value: unknown): value is Entry {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  return "response" in value || Array.isArray((value as Entry).chunks);
+  const { chunks } = value as Entry;
+  if (chunks !== undefined && !Array.isArray(chunks)) return false;
+  return "response" in value || Array.isArray(chunks);
 }
 
 /** One cached call. */
@@ -40,6 +42,9 @@ export interface MemoryStoreOptions {
 export function memoryStore(options: MemoryStoreOptions = {}): Store {
   const map = new Map<string, Entry>();
   const max = options.maxEntries ?? Infinity;
+  if (max !== Infinity && (!Number.isFinite(max) || max < 0)) {
+    throw new TypeError(`llm-memo: maxEntries must be a non-negative number.`);
+  }
   return {
     async get(key) {
       const entry = map.get(key);
@@ -99,8 +104,8 @@ export function diskStore(options: DiskStoreOptions = {}): Store {
       await mkdir(join(dir, key.slice(0, 2)), { recursive: true });
       // Write then rename so readers never see a half-written file.
       const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(entry, null, 2)}\n`);
       try {
+        await writeFile(tmp, `${JSON.stringify(entry, null, 2)}\n`);
         // Windows can return transient EPERM/EACCES/EBUSY when concurrent readers/writers race on rename.
         for (let attempt = 0; ; attempt++) {
           try {

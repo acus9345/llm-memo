@@ -78,6 +78,23 @@ describe("cachedClient", () => {
     assert.equal(client.chat, client.chat); // stable proxies
   });
 
+  it("leaves built-in leaf objects unwrapped", () => {
+    const raw = {
+      headers: new Headers({ "x-test": "1" }),
+      signal: new AbortController().signal,
+      createdAt: new Date(0),
+      url: new URL("https://example.com"),
+      chat: { completions: new Completions(new FakeClient()) },
+    };
+    const client = cachedClient(raw, { store: "memory" });
+    assert.equal(client.headers, raw.headers);
+    assert.equal(client.signal, raw.signal);
+    assert.equal(client.createdAt, raw.createdAt);
+    assert.equal(client.url, raw.url);
+    assert.equal(new Headers(client.headers).get("x-test"), "1");
+    assert.deepEqual(structuredClone(client.createdAt), raw.createdAt);
+  });
+
   it("records streams chunk by chunk and replays them", async () => {
     const raw = new FakeClient();
     const client = cachedClient(raw, { store: "memory" });
@@ -207,10 +224,14 @@ describe("createCache", () => {
     assert.deepEqual(await createCache({ dir }).call({ prompt: "p" }, () => (calls++, { answer: 43 })), { answer: 43 });
     assert.equal(calls, 1);
 
-    // Valid JSON that is not a valid entry (missing response/chunks) is also treated as a miss.
+    // Valid JSON that is not a valid entry (missing response/chunks or non-array chunks) is treated as a miss.
     writeFileSync(file, "{}");
     assert.deepEqual(await createCache({ dir }).call({ prompt: "p" }, () => (calls++, { answer: 44 })), { answer: 44 });
     assert.equal(calls, 2);
+
+    writeFileSync(file, JSON.stringify({ response: { answer: 0 }, chunks: "corrupt" }));
+    assert.deepEqual(await createCache({ dir }).call({ prompt: "p" }, () => (calls++, { answer: 45 })), { answer: 45 });
+    assert.equal(calls, 3);
 
     await cache.clear();
     assert.equal(existsSync(dir), false);
@@ -277,6 +298,45 @@ describe("createCache", () => {
     const key = ttlCache.key("bad-date");
     await store.set(key, { key, createdAt: "not-a-date", response: "stale" });
     assert.equal(await ttlCache.call("bad-date", () => "fresh"), "fresh");
+
+    const numKey = ttlCache.key("num-date");
+    await store.set(numKey, { key: numKey, createdAt: 2026 as unknown as string, response: "stale" });
+    assert.equal(await ttlCache.call("num-date", () => "fresh-num"), "fresh-num");
+
+    // Non-array chunks alongside response must not crash LLMCache.call().
+    const badChunksKey = "c".repeat(64);
+    await store.set(badChunksKey, {
+      key: badChunksKey,
+      createdAt: new Date().toISOString(),
+      response: "stale",
+      chunks: "bad" as unknown as unknown[],
+    });
+    const badCache = createCache({
+      store: {
+        ...store,
+        get: () => store.get(badChunksKey),
+      },
+    });
+    assert.equal(await badCache.call("any", () => "recomputed"), "recomputed");
+  });
+
+  it("validates memoryStore maxEntries and evicts LRU entries", async () => {
+    assert.throws(() => memoryStore({ maxEntries: -1 }), /maxEntries must be a non-negative number/);
+    assert.throws(() => memoryStore({ maxEntries: Number.NaN }), /maxEntries must be a non-negative number/);
+    assert.throws(() => memoryStore({ maxEntries: -Infinity }), /maxEntries must be a non-negative number/);
+
+    const zero = memoryStore({ maxEntries: 0 });
+    await zero.set("a", { key: "a", createdAt: new Date().toISOString(), response: 1 });
+    assert.equal(await zero.get("a"), undefined);
+
+    const lru = memoryStore({ maxEntries: 2 });
+    await lru.set("a", { key: "a", createdAt: new Date().toISOString(), response: 1 });
+    await lru.set("b", { key: "b", createdAt: new Date().toISOString(), response: 2 });
+    await lru.get("a"); // refresh "a"
+    await lru.set("c", { key: "c", createdAt: new Date().toISOString(), response: 3 });
+    assert.equal(await lru.get("b"), undefined);
+    assert.equal((await lru.get("a"))?.response, 1);
+    assert.equal((await lru.get("c"))?.response, 3);
   });
 
   it("handles concurrent diskStore reads and writes to the same key", async () => {
