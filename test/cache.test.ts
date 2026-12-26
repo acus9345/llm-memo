@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -208,6 +208,63 @@ describe("createCache", () => {
     assert.notEqual(cache.key({ model: "m" }), createCache({ store: "memory", namespace: "x" }).key({ model: "m" }));
   });
 
+  it("hashes files by content", async () => {
+    let calls = 0;
+    const raw = { audio: { transcriptions: { create: async (_body: unknown) => ({ text: `t${++calls}` }) } } };
+    const { transcriptions } = cachedClient(raw, { store: "memory" }).audio;
+    const text = async (file: unknown) => (await transcriptions.create({ model: "m", file })).text;
+
+    assert.equal(await text(new File(["aaa"], "a.wav")), "t1");
+    assert.equal(await text(new File(["bbb"], "a.wav")), "t2");
+    assert.equal(await text(new File(["aaa"], "a.wav")), "t1");
+
+    const dir = freshDir();
+    mkdirSync(dir);
+    writeFileSync(join(dir, "one.wav"), "one");
+    writeFileSync(join(dir, "two.wav"), "two");
+    assert.equal(await text(createReadStream(join(dir, "one.wav"))), "t3");
+    assert.equal(await text(createReadStream(join(dir, "two.wav"))), "t4");
+    assert.equal(await text(createReadStream(join(dir, "one.wav"))), "t3");
+  });
+
+  it("never caches a request with a stream it can't read twice", async () => {
+    let calls = 0;
+    const cache = createCache({ store: "memory" });
+    const upload = cache.wrap(async (_body: ReadableStream) => ++calls);
+    assert.equal(await upload(new Blob(["a"]).stream()), 1);
+    assert.equal(await upload(new Blob(["b"]).stream()), 2);
+    const replay = createCache({ store: cache.store, mode: "replay" });
+    await assert.rejects(replay.call(new Blob(["a"]).stream(), () => 1), CacheMissError);
+  });
+
+  it("passes responses JSON can't hold through every time", async () => {
+    let calls = 0;
+    const raw = { audio: { speech: { create: async (_body: unknown) => (calls++, new Response(new Uint8Array([1, 2, 3]))) } } };
+    const { speech } = cachedClient(raw, { store: "memory" }).audio;
+    const bytes = async () => [...new Uint8Array(await (await speech.create({ input: "hi" })).arrayBuffer())];
+    assert.deepEqual(await bytes(), [1, 2, 3]);
+    assert.deepEqual(await bytes(), [1, 2, 3]);
+    assert.deepEqual(await Promise.all([bytes(), bytes()]), [[1, 2, 3], [1, 2, 3]]);
+    assert.equal(calls, 4);
+  });
+
+  it("tells values without JSON of their own apart", () => {
+    const cache = createCache({ store: "memory" });
+    const form = (value: string) => {
+      const data = new FormData();
+      data.set("q", value);
+      return data;
+    };
+    for (const [a, b] of [
+      [new URLSearchParams("q=1"), new URLSearchParams("q=2")],
+      [form("1"), form("2")],
+      [/a/, /b/],
+      [new Uint8Array([1]).buffer, new Uint8Array([2]).buffer],
+    ]) {
+      assert.notEqual(cache.key([a]), cache.key([b]));
+    }
+  });
+
   it("writes readable files to disk and survives corrupt ones", async () => {
     const dir = freshDir();
     const cache = createCache({ dir });
@@ -235,6 +292,19 @@ describe("createCache", () => {
 
     await cache.clear();
     assert.equal(existsSync(dir), false);
+  });
+
+  it("leaves other files alone when clearing a disk store", async () => {
+    const dir = freshDir();
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "notes.md"), "keep");
+    writeFileSync(join(dir, "src", "a.json"), "keep");
+    const cache = createCache({ dir });
+    await cache.call({ prompt: "p" }, () => 1);
+    await cache.clear();
+    assert.deepEqual(readdirSync(dir).sort(), ["notes.md", "src"]);
+    assert.deepEqual(readdirSync(join(dir, "src")), ["a.json"]);
+    await createCache({ dir: freshDir() }).clear(); // a folder that doesn't exist yet
   });
 
   it("ignores empty or whitespace LLM_MEMO_DIR", async () => {
@@ -273,6 +343,12 @@ describe("createCache", () => {
     const b = createCache({ store: "memory", namespace: "ns2", ignoreKeys: ["request", "ns"] });
     assert.notEqual(a.key({ prompt: "one", request: "r1" }), a.key({ prompt: "two", request: "r2" }));
     assert.notEqual(a.key({ prompt: "one" }), b.key({ prompt: "one" }));
+  });
+
+  it("keeps calls apart when ignoreKeys names one of its own keys", async () => {
+    const double = createCache({ store: "memory", ignoreKeys: ["args", "method", "fn"] }).wrap((n: number) => n * 2);
+    assert.equal(await double(1), 2);
+    assert.equal(await double(2), 4);
   });
 
   it("handles circular requests when writing to cache", async () => {

@@ -10,6 +10,9 @@
  * await openai.chat.completions.create({ model: "gpt-5-mini", messages }); // instant, from .llm-cache/
  */
 import { createHash } from "node:crypto";
+import { createReadStream, ReadStream } from "node:fs";
+import { basename } from "node:path";
+import { Readable } from "node:stream";
 import { diskStore, memoryStore, type Entry, type Store } from "./stores.js";
 
 export { diskStore, memoryStore };
@@ -93,10 +96,30 @@ export class LLMCache {
     this.#storeRequest = options.storeRequest ?? true;
   }
 
-  /** The cache key for a request: sha256 of its canonical JSON. Key order doesn't matter. */
+  /**
+   * The cache key for a request: sha256 of its canonical JSON. Key order doesn't matter.
+   * Files can only be read asynchronously, so `call()` uses another key for a request that holds one.
+   */
   key(request: unknown): string {
+    return this.#hash(request);
+  }
+
+  /** The key `call()` uses, or `undefined` when the request holds a stream that can't be read without using it up. */
+  async #callKey(request: unknown): Promise<string | undefined> {
+    const files: Files = new Map();
+    const key = this.#hash(request, files);
+    if (files.size === 0) return key;
+    for (const file of files.keys()) {
+      const digest = await digestFile(file);
+      if (digest === undefined) return undefined;
+      files.set(file, digest);
+    }
+    return this.#hash(request, files);
+  }
+
+  #hash(request: unknown, files?: Files): string {
     const ns = JSON.stringify(this.#namespace ?? null);
-    const req = canonicalize(request, this.#ignore);
+    const req = canonicalize(request, this.#ignore, files);
     const canonical = req === undefined ? `{"ns":${ns}}` : `{"ns":${ns},"request":${JSON.stringify(req)}}`;
     return createHash("sha256").update(canonical).digest("hex");
   }
@@ -108,7 +131,12 @@ export class LLMCache {
    */
   async call<T>(request: unknown, fn: () => T | Promise<T>, options: CallOptions = {}): Promise<T> {
     if (this.mode === "off") return fn();
-    const key = this.key(request);
+    const key = await this.#callKey(request);
+    if (key === undefined) {
+      this.#stats.misses++;
+      if (this.mode === "replay") throw new CacheMissError(this.key(request), request);
+      return fn();
+    }
     const revive = options.revive ?? ((r: unknown) => r);
 
     if (this.mode !== "refresh") {
@@ -124,8 +152,8 @@ export class LLMCache {
     const pending = this.#inflight.get(key);
     if (pending) {
       const shared = await pending;
-      // A stream can only be read once, so an overlapping identical call makes its own.
-      if (!isAsyncIterable(shared)) return shared as T;
+      // A stream or a response body can only be read once, so an overlapping identical call makes its own.
+      if (!isAsyncIterable(shared) && !isBinary(shared)) return shared as T;
       return this.#fetch(key, request, fn) as Promise<T>;
     }
     const promise = this.#fetch(key, request, fn);
@@ -140,7 +168,8 @@ export class LLMCache {
   async #fetch(key: string, request: unknown, fn: () => unknown): Promise<unknown> {
     const result = await fn();
     if (isAsyncIterable(result)) return this.#record(key, request, result);
-    if (this.mode !== "read-only") await this.#write(key, request, { response: toJson(result) });
+    // JSON would turn audio or file content into `{}`, so those responses are never saved.
+    if (this.mode !== "read-only" && !isBinary(result)) await this.#write(key, request, { response: toJson(result) });
     return result;
   }
 
@@ -154,7 +183,7 @@ export class LLMCache {
   ): (...args: A) => Promise<R> {
     const name = options.name ?? (fn.name || "anonymous");
     return (...args: A) =>
-      this.call({ fn: name, args: options.key ? options.key(...args) : args }, () => fn(...args), options);
+      this.call(envelope({ fn: name, args: options.key ? options.key(...args) : args }), () => fn(...args), options);
   }
 
   /** Hit, miss and write counts since the cache was created. */
@@ -245,7 +274,7 @@ export function cachedClient<T extends object>(client: T, options: CachedClientO
           const fn = value as (...a: unknown[]) => unknown;
           return (...args: unknown[]) =>
             cache.call(
-              { method: childPath, args: options.keyAllArgs ? args : args.slice(0, 1) },
+              envelope({ method: childPath, args: options.keyAllArgs ? args : args.slice(0, 1) }),
               () => fn.apply(t, args),
               options,
             );
@@ -284,6 +313,44 @@ export function parseTtl(ttl: number | string): number {
   return Number(m[1]) * TTL_UNITS[m[2]!.toLowerCase()]!;
 }
 
+/** Files and streams in a request, with a digest of their content once it has been read. */
+type Files = Map<object, string | undefined>;
+
+/** Requests built by `wrap()` and `cachedClient()`. Their own keys are never subject to `ignoreKeys`. */
+const envelopes = new WeakSet<object>();
+
+function envelope<T extends object>(request: T): T {
+  envelopes.add(request);
+  return request;
+}
+
+/** Content that isn't part of an object's JSON: `fs.createReadStream()`, a `File`, a response body. */
+function isFile(value: object): boolean {
+  return value instanceof Blob || value instanceof Response || value instanceof ReadableStream || value instanceof Readable;
+}
+
+/** A name and content hash for a file, or `undefined` for a stream that can only be read once. */
+async function digestFile(file: object): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  if (file instanceof Blob) {
+    for await (const chunk of file.stream()) hash.update(chunk);
+    return `file:${file instanceof File ? file.name : ""}:${file.type}:${hash.digest("hex")}`;
+  }
+  if (!(file instanceof ReadStream) || typeof file.path !== "string" || file.path === "") return undefined;
+  // Read the file again rather than the stream, which the call still needs.
+  const { start, end } = file as ReadStream & { start?: number; end?: number };
+  try {
+    for await (const chunk of createReadStream(file.path, { ...(start === undefined ? {} : { start }), ...(end === undefined ? {} : { end }) })) hash.update(chunk as Buffer);
+  } catch {
+    return undefined; // the call reports a missing file itself
+  }
+  return `file:${basename(file.path)}::${hash.digest("hex")}`;
+}
+
+function isBinary(value: unknown): boolean {
+  return value instanceof Response || value instanceof Blob || value instanceof ArrayBuffer;
+}
+
 /**
  * Canonical JSON: object keys sorted, `undefined` and functions dropped, class instances
  * other than Date reduced to their `toJSON()` or their class name (an `AbortSignal` doesn't change the key).
@@ -292,7 +359,7 @@ export function stableStringify(value: unknown, ignore: ReadonlySet<string> = ne
   return JSON.stringify(canonicalize(value, ignore)) ?? "null";
 }
 
-function canonicalize(value: unknown, ignore: ReadonlySet<string>): unknown {
+function canonicalize(value: unknown, ignore: ReadonlySet<string>, files?: Files): unknown {
   const seen = new WeakSet<object>();
   const walk = (v: unknown): unknown => {
     if (v === null || typeof v === "string" || typeof v === "boolean") return v;
@@ -305,6 +372,14 @@ function canonicalize(value: unknown, ignore: ReadonlySet<string>): unknown {
       if (Array.isArray(v)) return v.map((x) => walk(x) ?? null);
       if (v instanceof Date) return Number.isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
       if (ArrayBuffer.isView(v)) return Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64");
+      if (v instanceof ArrayBuffer) return Buffer.from(v).toString("base64");
+      if (v instanceof URLSearchParams || v instanceof RegExp) return String(v);
+      if (v instanceof FormData) return walk([...v]);
+      if (files && isFile(v)) {
+        const digest = files.get(v);
+        if (digest === undefined) files.set(v, undefined);
+        else return digest;
+      }
       const proto = Object.getPrototypeOf(v) as object | null;
       const isPlain =
         proto === Object.prototype ||
@@ -319,7 +394,7 @@ function canonicalize(value: unknown, ignore: ReadonlySet<string>): unknown {
       }
       const out = Object.create(null) as Record<string, unknown>;
       for (const k of Object.keys(v).sort()) {
-        if (ignore.has(k)) continue;
+        if (ignore.has(k) && !(v === value && envelopes.has(v))) continue;
         const w = walk((v as Record<string, unknown>)[k]);
         if (w !== undefined) out[k] = w;
       }

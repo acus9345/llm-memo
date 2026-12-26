@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Files in a request are part of the key. Two `audio.transcriptions.create` calls with different files shared one entry, so the second got the first one's transcript. Recordings of requests with files have to be made again.
+- Audio and other non-JSON responses are passed through instead of being saved as `{}`, which broke the second `audio.speech.create` call. If you have such entries, clear the cache.
+- `URLSearchParams`, `FormData`, `RegExp` and `ArrayBuffer` arguments are hashed by value.
+- `ignoreKeys: ["args"]` or `["method"]` no longer makes unrelated calls share an entry.
+- `clear()` on the disk store deletes cache entries only, not everything else in the folder.
+
 ## [0.1.2] - 2026-12-07
 
 ### Fixed

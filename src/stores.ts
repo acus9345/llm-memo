@@ -1,8 +1,16 @@
-import { mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const RETRYABLE_RENAME = new Set(["EPERM", "EACCES", "EBUSY"]);
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== "ENOENT") throw error;
+}
+
+function ignoreNotEmpty(error: NodeJS.ErrnoException): void {
+  if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST" && error.code !== "ENOENT") throw error;
+}
 
 function isEntry(value: unknown): value is Entry {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -126,7 +134,16 @@ export function diskStore(options: DiskStoreOptions = {}): Store {
       await rm(pathFor(key), { force: true });
     },
     async clear() {
-      await rm(dir, { recursive: true, force: true });
+      // Delete entries only: `dir` can be a folder that holds other files too.
+      const folders = await readdir(dir, { withFileTypes: true }).catch(ignoreMissing);
+      for (const folder of folders ?? []) {
+        if (!folder.isDirectory() || folder.name.length > 2) continue;
+        const path = join(dir, folder.name);
+        const names = (await readdir(path)).filter((name) => name.startsWith(folder.name) && /\.(json|tmp)$/.test(name));
+        await Promise.all(names.map((name) => rm(join(path, name), { force: true })));
+        await rmdir(path).catch(ignoreNotEmpty);
+      }
+      await rmdir(dir).catch(ignoreNotEmpty);
     },
   };
 }

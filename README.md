@@ -115,9 +115,9 @@ Creates an `LLMCache` with the same options as above, for code that doesn't go t
 
 - `cache.wrap(fn, { key?, name?, revive? })` returns a cached version of an async function. Every argument is hashed unless you pass `key: (...args) => whatToHash`.
 - `cache.call(request, fn)` returns the cached response for `request` or runs `fn` and saves its result.
-- `cache.key(request)` returns the sha256 key for a request.
+- `cache.key(request)` returns the sha256 key for a request. For a request that holds a file, `call()` uses another key, because it also hashes the file's content.
 - `cache.stats()` returns `{ hits, misses, writes }`.
-- `cache.clear()` deletes every entry.
+- `cache.clear()` deletes every entry, and leaves other files in the folder alone.
 
 ```js
 import { createCache } from "llm-memo";
@@ -149,6 +149,8 @@ On disk, entries live in `<dir>/<first two characters of the key>/<key>.json`:
 - Keys come from the request only, so the same prompt sent with different API keys or to a different base URL shares an entry. Use `namespace` to separate them.
 - Errors are never cached. A failed call is retried next time.
 - A stream is saved only once it has been read to the end.
+- Files in a request (`File`, `Blob`, `fs.createReadStream()`) are hashed by name and content. A request that holds any other stream is never cached.
+- Responses that aren't JSON, such as the audio from `audio.speech.create`, are never saved.
 - Add `.llm-cache/` to `.gitignore` if you don't want to commit recordings.
 
 ## License
